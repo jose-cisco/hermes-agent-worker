@@ -146,6 +146,61 @@ def seed_hermes_home() -> None:
 # Hermes messaging gateway (Telegram bot, kanban, ...)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Memory diagnostics (RSS/PSS per process, logged periodically to Render logs)
+# ---------------------------------------------------------------------------
+
+def _proc_mem_kb(pid: str) -> tuple[int, int, str]:
+    rss = pss = 0
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    rss = int(line.split()[1])
+    except Exception:
+        pass
+    try:
+        with open(f"/proc/{pid}/smaps_rollup", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("Pss:"):
+                    pss = int(line.split()[1])
+                    break
+    except Exception:
+        pass
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            cmd = fh.read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    except Exception:
+        cmd = ""
+    return rss, pss, cmd
+
+
+def log_memory(tag: str) -> None:
+    try:
+        parts = []
+        total_rss = total_pss = 0
+        pids = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            rss, pss, cmd = _proc_mem_kb(entry)
+            if rss > 0:
+                pids.append((int(entry), rss, pss, cmd))
+        for pid, rss, pss, cmd in sorted(pids):
+            total_rss += rss
+            total_pss += pss
+            short = cmd[:110].replace(" ", "_")
+            parts.append(f"{pid}:{rss//1024}M/{pss//1024}M:{short}")
+        log(f"MEM[{tag}] total_rss={total_rss//1024}M total_pss={total_pss//1024}M | " + " | ".join(parts))
+    except Exception as exc:
+        log(f"MEM[{tag}] error: {exc}")
+
+
+def _memory_monitor(stop: threading.Event) -> None:
+    while not stop.wait(float(os.environ.get("HERMES_MEM_LOG_INTERVAL", "15"))):
+        log_memory("tick")
+
+
 class GatewaySupervisor:
     def __init__(self) -> None:
         self._proc: subprocess.Popen | None = None
@@ -495,6 +550,17 @@ class Handler(BaseHTTPRequestHandler):
     def _path(self) -> str:
         return urlsplit(self.path).path.rstrip("/") or "/"
 
+    def do_HEAD(self) -> None:  # noqa: N802
+        path = self._path()
+        if path in ("/health", "/healthz", "/"):
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self) -> None:  # noqa: N802
         path = self._path()
         if path in ("/health", "/healthz", "/"):
@@ -588,6 +654,10 @@ def main() -> None:
     seed_hermes_home()
     log(f"hermes bin={HERMES_BIN} home={HERMES_HOME} model={MODEL} provider={PROVIDER} port={PORT}")
     SUPERVISOR.start()
+    mem_stop = threading.Event()
+    threading.Thread(target=_memory_monitor, args=(mem_stop,), name="mem-monitor", daemon=True).start()
+    log_memory("startup")
+    threading.Timer(5.0, lambda: log_memory("after5s")).start()
 
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
@@ -603,6 +673,7 @@ def main() -> None:
     try:
         srv.serve_forever(poll_interval=0.5)
     finally:
+        mem_stop.set()
         srv.server_close()
         SUPERVISOR.stop()
         MCP.close()

@@ -17,6 +17,12 @@ ENV HOME=/home/hermes \
     HERMES_HOME=/home/hermes/.hermes \
     PATH=/home/hermes/.local/bin:/home/hermes/.hermes/hermes-agent/.hermes/bin:/usr/local/bin:/usr/bin:/bin \
     PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    MALLOC_ARENA_MAX=2 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    TOKENIZERS_PARALLELISM=false \
     HERMES_MODEL=gemini-3.1-flash-lite \
     HERMES_PROVIDER=gemini
 

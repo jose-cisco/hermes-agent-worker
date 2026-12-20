@@ -3,27 +3,24 @@ database:
   journal_mode: wal
 runtime:
   nofile_soft_limit: 4096
-  malloc_arena_max: 4
+  malloc_arena_max: 2
   disk_reserve_mb: 16
 attachments:
   storage: hermes-home
 plugins:
   clone_timeout_seconds: 300
   enabled:
-  - google
-  - hermes-mobile-app-connector
   - mcp-serve
-  - qqbot
-  - weixin
   disabled: []
 model:
   default: gemini-3.1-flash-lite
   provider: gemini
   base_url: https://openrouter.ai/api/v1
 kanban:
-  review_dispatch: true
+  review_dispatch: false
+  dispatch_in_gateway: false
 cron:
-  catch_up_missed: true
+  catch_up_missed: false
 terminal:
   backend: local
   cwd: .
@@ -109,7 +106,7 @@ platform_toolsets:
   signal:
   - hermes-signal
 stt:
-  enabled: true
+  enabled: false
   local:
     model: base
   language: en
@@ -134,14 +131,9 @@ auth:
   adopt_external_logins: true
   codex_login_flow: device_code
 updates:
-  check: true
+  check: false
   backup_keep: 5
   non_interactive_local_changes: stash
-_default_plugins_installed:
-- google
-- hermes-mobile-app-connector
-- qqbot
-- weixin
 fallback_providers:
 - provider: gemini
   model: gemini-3-flash-preview
