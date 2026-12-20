@@ -1,0 +1,2 @@
+# No third-party dependencies — app.py uses the Python stdlib only.
+# (Hermes Agent is installed inside the Docker image by the official installer.)

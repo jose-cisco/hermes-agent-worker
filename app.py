@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""Hermes Agent worker container (designed for Render free web service; any Docker host works).
+
+Runs the full Hermes Agent stack inside the container:
+  * Hermes messaging gateway (`hermes gateway run`, Telegram bot, kanban, ...)
+  * Hermes MCP server (`hermes mcp serve`) exposed over MCP Streamable HTTP
+
+Endpoints (port $PORT, default 8000; Render injects PORT=10000):
+  GET  /health        -> health JSON (no auth)
+  POST /mcp           -> MCP Streamable HTTP JSON-RPC endpoint (Bearer auth)
+  POST /mcp/message   -> alias of /mcp (Bearer auth)
+
+Auth: `Authorization: Bearer <HERMES_API_TOKEN>` on all MCP endpoints.
+The token is read from the HERMES_API_TOKEN environment variable.
+
+All state lives in ephemeral container storage ($HERMES_HOME) and is seeded
+from environment variables at startup; no keys are baked into the image.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+HOME = os.path.expanduser("~")
+HERMES_HOME = os.environ.get("HERMES_HOME") or os.path.join(HOME, ".hermes")
+TOKEN = os.environ.get("HERMES_API_TOKEN", "")
+MODEL = os.environ.get("HERMES_MODEL", "gemini-3.1-flash-lite")
+PROVIDER = os.environ.get("HERMES_PROVIDER", "gemini")
+PORT = int(os.environ.get("HERMES_BRIDGE_PORT") or os.environ.get("PORT") or "8000")
+MCP_TIMEOUT_S = float(os.environ.get("HERMES_MCP_TIMEOUT", "120"))
+MAX_BODY = 1_000_000
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def log(msg: str) -> None:
+    sys.stderr.write(f"[hermes-worker] {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {msg}\n")
+    sys.stderr.flush()
+
+
+def find_hermes_bin() -> str:
+    candidates = [
+        os.path.expanduser("~/.local/bin/hermes"),
+        os.path.join(HERMES_HOME, "hermes-agent", ".hermes", "bin", "hermes"),
+        "/home/hermes/.local/bin/hermes",
+        "/home/hermes/.hermes/hermes-agent/.hermes/bin/hermes",
+    ]
+    for path in candidates:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return "hermes"
+
+
+HERMES_BIN = find_hermes_bin()
+
+
+def hermes_env() -> dict:
+    env = os.environ.copy()
+    env["HERMES_HOME"] = HERMES_HOME
+    env["HERMES_MODEL"] = MODEL
+    env["PYTHONUNBUFFERED"] = "1"
+    env["HERMES_ACCEPT_HOOKS"] = "1"
+    return env
+
+
+def _write_private(path: str, content: str) -> None:
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+
+
+def seed_hermes_home() -> None:
+    """Seed $HERMES_HOME/.env and config.yaml from container env vars."""
+    for sub in (
+        "cron", "sessions", "logs", "pairing", "hooks", "image_cache",
+        "audio_cache", "memories", "skills", "kanban",
+    ):
+        os.makedirs(os.path.join(HERMES_HOME, sub), exist_ok=True)
+
+    env_keys = [
+        "GEMINI_API_KEY",
+        "GOOGLEAPIS_API_KEY",
+        "OPENROUTER_API_KEY",
+        "NVIDIA_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_ALLOWED_USERS",
+        "TELEGRAM_HOME_CHANNEL",
+        "TELEGRAM_HOME_CHANNEL_THREAD_ID",
+    ]
+    lines = ["# Generated at container start from environment variables."]
+    for key in env_keys:
+        value = os.environ.get(key)
+        if not value:
+            continue
+        if re.search(r"[\s#'\"]", value):
+            value = json.dumps(value)
+        lines.append(f"{key}={value}")
+    _write_private(os.path.join(HERMES_HOME, ".env"), "\n".join(lines) + "\n")
+
+    cfg_path = os.path.join(HERE, "config.yaml")
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg_text = fh.read()
+        out_lines = cfg_text.splitlines()
+        in_model = False
+        for i, line in enumerate(out_lines):
+            if line.startswith("model:"):
+                in_model = True
+                continue
+            if in_model and line and not line[0].isspace():
+                in_model = False
+            if in_model:
+                stripped = line.strip()
+                if stripped.startswith("default:"):
+                    out_lines[i] = f"  default: {json.dumps(MODEL)}"
+                elif stripped.startswith("provider:"):
+                    out_lines[i] = f"  provider: {json.dumps(PROVIDER)}"
+        _write_private(
+            os.path.join(HERMES_HOME, "config.yaml"),
+            "\n".join(out_lines) + "\n",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Hermes messaging gateway (Telegram bot, kanban, ...)
+# ---------------------------------------------------------------------------
+
+class GatewaySupervisor:
+    def __init__(self) -> None:
+        self._proc: subprocess.Popen | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def running(self) -> bool:
+        p = self._proc
+        return bool(p is not None and p.poll() is None)
+
+    def start(self) -> None:
+        if os.environ.get("HERMES_DISABLE_GATEWAY", "").lower() in ("1", "true", "yes"):
+            log("gateway disabled via HERMES_DISABLE_GATEWAY")
+            return
+        if not os.environ.get("TELEGRAM_BOT_TOKEN") and os.environ.get(
+            "HERMES_FORCE_GATEWAY", ""
+        ).lower() not in ("1", "true", "yes"):
+            log("gateway not started: TELEGRAM_BOT_TOKEN is not configured")
+            return
+        self._thread = threading.Thread(target=self._run, name="hermes-gateway", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            cmd = [
+                HERMES_BIN, "gateway", "run",
+                "--no-supervise", "--replace", "--accept-hooks",
+            ]
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    env=hermes_env(),
+                    cwd=HERMES_HOME,
+                    stdin=subprocess.DEVNULL,
+                )
+            except OSError as exc:
+                log(f"gateway spawn failed: {exc}; retrying in 5s")
+                self._stop.wait(5.0)
+                continue
+            self._proc = proc
+            log(f"gateway started pid={proc.pid}")
+            while proc.poll() is None and not self._stop.is_set():
+                self._stop.wait(1.0)
+            if self._stop.is_set():
+                self._terminate(proc)
+                break
+            log(f"gateway exited code={proc.returncode}; restarting in 5s")
+            self._stop.wait(5.0)
+        self._proc = None
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        p = self._proc
+        if p is not None:
+            self._terminate(p)
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# MCP stdio client -> Streamable HTTP bridge
+# ---------------------------------------------------------------------------
+
+class MCPError(Exception):
+    pass
+
+
+class MCPTransportError(MCPError):
+    pass
+
+
+class MCPTimeout(MCPError):
+    pass
+
+
+class HermesMCPClient:
+    """Serialized client for a persistent `hermes mcp serve` stdio subprocess."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._q: queue.Queue | None = None
+        self._ready = False
+
+    @property
+    def alive(self) -> bool:
+        p = self._proc
+        return bool(p is not None and p.poll() is None and self._ready)
+
+    def _kill_locked(self) -> None:
+        p, self._proc, self._q = self._proc, None, None
+        self._ready = False
+        if p is None:
+            return
+        try:
+            if p.stdin:
+                p.stdin.close()
+        except Exception:
+            pass
+        if p.poll() is None:
+            try:
+                p.terminate()
+                p.wait(timeout=3)
+            except Exception:
+                try:
+                    p.kill()
+                    p.wait(timeout=3)
+                except Exception:
+                    pass
+
+    def _spawn_locked(self) -> tuple[subprocess.Popen, queue.Queue]:
+        self._kill_locked()
+        proc = subprocess.Popen(
+            [HERMES_BIN, "mcp", "serve"],
+            env=hermes_env(),
+            cwd=HERMES_HOME,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,  # inherit container logs; never mix into stdout JSON lines
+            text=True,
+            bufsize=1,
+        )
+        q: queue.Queue = queue.Queue()
+
+        def reader() -> None:
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    q.put(line)
+            except Exception:
+                pass
+            finally:
+                q.put(None)
+
+        threading.Thread(target=reader, name="hermes-mcp-stdout", daemon=True).start()
+        self._proc = proc
+        self._q = q
+        return proc, q
+
+    @staticmethod
+    def _exchange_locked(
+        proc: subprocess.Popen,
+        q: queue.Queue,
+        msg: dict,
+        timeout: float,
+    ) -> dict | None:
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps(msg, separators=(",", ":")) + "\n")
+            proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            raise MCPTransportError(f"write failed: {exc}") from exc
+
+        if "id" not in msg:
+            return None
+
+        msg_id = msg["id"]
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise MCPTimeout(f"timeout after {timeout:.0f}s")
+            try:
+                raw = q.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise MCPTimeout(f"timeout after {timeout:.0f}s") from exc
+            if raw is None:
+                raise MCPTransportError("hermes mcp serve closed stdout")
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                log(f"ignoring non-JSON line from hermes mcp serve: {raw[:160]!r}")
+                continue
+            if isinstance(obj, dict) and obj.get("id") == msg_id:
+                return obj
+            if isinstance(obj, dict) and "method" in obj:
+                log(f"ignoring server notification: {obj.get('method')}")
+                continue
+            log(f"ignoring unmatched MCP message id={obj.get('id') if isinstance(obj, dict) else '?'}")
+
+    def _initialize_locked(self, timeout: float) -> None:
+        proc, q = self._spawn_locked()
+        init_msg = {
+            "jsonrpc": "2.0",
+            "id": f"bridge-init-{uuid.uuid4().hex}",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "hermes-worker-bridge", "version": "1.0"},
+            },
+        }
+        resp = self._exchange_locked(proc, q, init_msg, timeout)
+        if resp is None or "error" in resp:
+            raise MCPTransportError(f"initialize failed: {resp}")
+        self._exchange_locked(
+            proc, q,
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            timeout,
+        )
+        self._ready = True
+
+    def request(self, msg: dict, timeout: float | None = None) -> dict | None:
+        timeout = MCP_TIMEOUT_S if timeout is None else timeout
+        method = msg.get("method")
+
+        with self._lock:
+            # A fresh client initialize always gets a fresh server session.
+            if method == "initialize":
+                self._spawn_locked()
+                try:
+                    resp = self._exchange_locked(self._proc, self._q, msg, timeout)
+                except Exception:
+                    self._kill_locked()
+                    raise
+                self._ready = True
+                return resp
+
+            if method is None and "result" in msg or "error" in msg:
+                # Client response to a server request; best effort.
+                if self._proc is not None and self._proc.poll() is None and self._q is not None:
+                    try:
+                        self._exchange_locked(self._proc, self._q, msg, timeout)
+                    except MCPError:
+                        pass
+                return None
+
+            if not self._ready or self._proc is None or self._proc.poll() is not None:
+                try:
+                    self._initialize_locked(timeout)
+                except Exception:
+                    self._kill_locked()
+                    raise
+
+            # Notifications only need forwarding; if the subprocess died, drop them.
+            if method is not None and "id" not in msg:
+                if self._proc is None or self._proc.poll() is not None:
+                    self._kill_locked()
+                    return None
+                try:
+                    self._exchange_locked(self._proc, self._q, msg, timeout)
+                except MCPTransportError:
+                    self._kill_locked()
+                return None
+
+            retryable = method != "tools/call"
+            attempts = 2 if retryable else 1
+            last_exc: Exception | None = None
+            for _ in range(attempts):
+                try:
+                    if self._proc is None or self._proc.poll() is not None or not self._ready:
+                        self._initialize_locked(timeout)
+                    return self._exchange_locked(self._proc, self._q, msg, timeout)
+                except MCPTimeout as exc:
+                    self._kill_locked()
+                    raise exc
+                except MCPError as exc:
+                    last_exc = exc
+                    self._kill_locked()
+            raise MCPTransportError(str(last_exc) if last_exc else "MCP transport error")
+
+    def close(self) -> None:
+        with self._lock:
+            self._kill_locked()
+
+
+MCP = HermesMCPClient()
+
+
+# ---------------------------------------------------------------------------
+# HTTP server
+# ---------------------------------------------------------------------------
+
+def _authorized(handler: BaseHTTPRequestHandler) -> bool:
+    if not TOKEN:
+        handler.close_connection = True
+        handler._json(503, {"ok": False, "error": "HERMES_API_TOKEN not configured"})
+        return False
+    header = handler.headers.get("Authorization", "")
+    expected = f"Bearer {TOKEN}"
+    if not hmac.compare_digest(header.encode("utf-8"), expected.encode("utf-8")):
+        handler.close_connection = True
+        handler._json(
+            401,
+            {"ok": False, "error": "unauthorized"},
+            headers={"WWW-Authenticate": 'Bearer realm="hermes-worker"'},
+        )
+        return False
+    return True
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "HermesWorker/2.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args) -> None:
+        # Don't echo query strings/headers; keep a compact access log.
+        sys.stderr.write(f"[http] {self.address_string()} {fmt % args}\n")
+
+    def _json(self, code: int, payload, headers: dict | None = None) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _path(self) -> str:
+        return urlsplit(self.path).path.rstrip("/") or "/"
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = self._path()
+        if path in ("/health", "/healthz", "/"):
+            self._json(200, {
+                "ok": True,
+                "service": "hermes-worker",
+                "model": MODEL,
+                "token_configured": bool(TOKEN),
+                "gateway": {"running": SUPERVISOR.running},
+                "mcp": {"running": MCP.alive},
+            })
+            return
+        if path == "/mcp":
+            self._json(
+                405,
+                {"ok": False, "error": "method not allowed; use POST"},
+                headers={"Allow": "POST, DELETE"},
+            )
+            return
+        self._json(404, {"ok": False, "error": "not found"})
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        if self._path() != "/mcp":
+            self._json(404, {"ok": False, "error": "not found"})
+            return
+        if not _authorized(self):
+            return
+        # Stateless session: nothing to terminate, confirm success.
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self._path() not in ("/mcp", "/mcp/message"):
+            self._json(404, {"ok": False, "error": "not found"})
+            return
+        if not _authorized(self):
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_BODY:
+            self._json(400, {"ok": False, "error": "bad content length"})
+            return
+        try:
+            raw = self.rfile.read(length)
+            msg = json.loads(raw)
+        except Exception as exc:  # noqa: BLE001
+            self._json(400, {"ok": False, "error": f"invalid JSON: {exc}"})
+            return
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            self._json(400, {"ok": False, "error": "expected a JSON-RPC 2.0 object"})
+            return
+
+        is_notification = "id" not in msg
+        try:
+            resp = MCP.request(msg, timeout=MCP_TIMEOUT_S)
+        except MCPTimeout as exc:
+            self._json(504, {
+                "jsonrpc": "2.0",
+                "id": msg.get("id"),
+                "error": {"code": -32000, "message": str(exc)},
+            })
+            return
+        except MCPError as exc:
+            log(f"MCP error on {msg.get('method')}: {exc}")
+            self._json(502, {
+                "jsonrpc": "2.0",
+                "id": msg.get("id"),
+                "error": {"code": -32001, "message": str(exc)},
+            })
+            return
+
+        if is_notification or resp is None:
+            # JSON-RPC notifications get 202 Accepted with no body.
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self._json(200, resp)
+
+
+SUPERVISOR = GatewaySupervisor()
+
+
+def main() -> None:
+    if not TOKEN:
+        log("WARNING: HERMES_API_TOKEN is not set; MCP endpoints will return 503")
+    seed_hermes_home()
+    log(f"hermes bin={HERMES_BIN} home={HERMES_HOME} model={MODEL} provider={PROVIDER} port={PORT}")
+    SUPERVISOR.start()
+
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    srv.daemon_threads = True
+    log(f"listening on 0.0.0.0:{PORT}")
+
+    def _shutdown(signum, _frame):
+        log(f"received signal {signum}; shutting down")
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    finally:
+        srv.server_close()
+        SUPERVISOR.stop()
+        MCP.close()
+        log("stopped")
+
+
+if __name__ == "__main__":
+    main()
