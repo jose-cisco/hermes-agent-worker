@@ -306,6 +306,7 @@ class HermesMCPClient:
         self._proc: subprocess.Popen | None = None
         self._q: queue.Queue | None = None
         self._ready = False
+        self._init_result: dict | None = None
         self._stderr_tail: list[str] = []
 
     @property
@@ -316,6 +317,7 @@ class HermesMCPClient:
     def _kill_locked(self) -> None:
         p, self._proc, self._q = self._proc, None, None
         self._ready = False
+        self._init_result = None
         if p is None:
             return
         try:
@@ -421,13 +423,13 @@ class HermesMCPClient:
                 continue
             log(f"ignoring unmatched MCP message id={obj.get('id') if isinstance(obj, dict) else '?'}")
 
-    def _initialize_locked(self, timeout: float) -> None:
+    def _initialize_locked(self, timeout: float, params: dict | None = None) -> None:
         proc, q = self._spawn_locked()
         init_msg = {
             "jsonrpc": "2.0",
             "id": f"bridge-init-{uuid.uuid4().hex}",
             "method": "initialize",
-            "params": {
+            "params": params or {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
                 "clientInfo": {"name": "hermes-worker-bridge", "version": "1.0"},
@@ -436,6 +438,10 @@ class HermesMCPClient:
         resp = self._exchange_locked(proc, q, init_msg, timeout)
         if resp is None or "error" in resp:
             raise MCPTransportError(f"initialize failed: {resp}")
+        result = resp.get("result")
+        if not isinstance(result, dict):
+            raise MCPTransportError(f"initialize returned no result: {resp}")
+        self._init_result = result
         self._exchange_locked(
             proc, q,
             {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
@@ -443,21 +449,53 @@ class HermesMCPClient:
         )
         self._ready = True
 
+    def _is_ready_locked(self) -> bool:
+        return bool(
+            self._ready
+            and self._init_result is not None
+            and self._proc is not None
+            and self._proc.poll() is None
+        )
+
+    def ensure_ready(self, timeout: float | None = None) -> None:
+        """Start and initialize the stdio child once; later clients reuse it."""
+        timeout = MCP_TIMEOUT_S if timeout is None else timeout
+        with self._lock:
+            if self._is_ready_locked():
+                return
+            try:
+                self._initialize_locked(timeout)
+            except Exception:
+                self._kill_locked()
+                raise
+
     def request(self, msg: dict, timeout: float | None = None) -> dict | None:
         timeout = MCP_TIMEOUT_S if timeout is None else timeout
         method = msg.get("method")
 
         with self._lock:
-            # A fresh client initialize always gets a fresh server session.
+            # The stdio child is a single long-lived server. Every HTTP client
+            # initialize gets the cached server result instead of killing and
+            # respawning a child (~90s cold start on 0.1 vCPU).
             if method == "initialize":
-                self._spawn_locked()
-                try:
-                    resp = self._exchange_locked(self._proc, self._q, msg, timeout)
-                except Exception:
-                    self._kill_locked()
-                    raise
-                self._ready = True
-                return resp
+                if not self._is_ready_locked():
+                    params = msg.get("params")
+                    try:
+                        self._initialize_locked(
+                            timeout, params=params if isinstance(params, dict) else None
+                        )
+                    except Exception:
+                        self._kill_locked()
+                        raise
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg.get("id"),
+                    "result": self._init_result,
+                }
+
+            if method == "notifications/initialized":
+                # Already sent to the child by _initialize_locked().
+                return None
 
             if method is None and "result" in msg or "error" in msg:
                 # Client response to a server request; best effort.
@@ -468,7 +506,7 @@ class HermesMCPClient:
                         pass
                 return None
 
-            if not self._ready or self._proc is None or self._proc.poll() is not None:
+            if not self._is_ready_locked():
                 try:
                     self._initialize_locked(timeout)
                 except Exception:
@@ -508,6 +546,19 @@ class HermesMCPClient:
 
 
 MCP = HermesMCPClient()
+
+
+def warm_mcp() -> None:
+    """Spawn/initialize the stdio child right after boot so clients are fast."""
+    if os.environ.get("HERMES_MCP_WARMUP", "1").lower() in ("0", "false", "no", "off"):
+        return
+    time.sleep(2.0)
+    started = time.monotonic()
+    try:
+        MCP.ensure_ready()
+        log(f"MCP warmup ready in {time.monotonic() - started:.1f}s")
+    except Exception as exc:  # noqa: BLE001
+        log(f"MCP warmup failed after {time.monotonic() - started:.1f}s: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -669,6 +720,7 @@ def main() -> None:
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
     log(f"listening on 0.0.0.0:{PORT}")
+    threading.Thread(target=warm_mcp, name="mcp-warmup", daemon=True).start()
 
     def _shutdown(signum, _frame):
         log(f"received signal {signum}; shutting down")
