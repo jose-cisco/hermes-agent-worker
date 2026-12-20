@@ -121,8 +121,10 @@ warm-up; default on), `HERMES_MEM_LOG_INTERVAL=15`.
    `~/.agent-team/hermes-render.env` (chmod 600) with `WORKER_URL` and
    `HERMES_API_TOKEN`.
 
-Current live deploy: `dep-dck1lktbedkc73bogd10` (commit `301b19f`, live
-2026-12-20T18:15:21Z).
+Application code commit: `301b19f` (live 2026-12-20T18:15:21Z). A docs-only
+commit (`5ace3e7`) triggered an automatic cached redeploy (live
+2026-12-20T18:25:05Z, warm again 73 s later); later docs pushes may similarly
+redeploy the same image.
 
 ## Verify
 
