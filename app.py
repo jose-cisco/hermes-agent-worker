@@ -3,7 +3,7 @@
 
 Runs the full Hermes Agent stack inside the container:
   * Hermes messaging gateway (`hermes gateway run`, Telegram bot, kanban, ...)
-  * Hermes MCP server (`hermes mcp serve`) exposed over MCP Streamable HTTP
+  * Hermes MCP server (`hermes mcp-serve`) exposed over MCP Streamable HTTP
 
 Endpoints (port $PORT, default 8000; Render injects PORT=10000):
   GET  /health        -> health JSON (no auth)
@@ -237,7 +237,7 @@ class MCPTimeout(MCPError):
 
 
 class HermesMCPClient:
-    """Serialized client for a persistent `hermes mcp serve` stdio subprocess."""
+    """Serialized client for a persistent `hermes mcp-serve` stdio subprocess."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -277,7 +277,7 @@ class HermesMCPClient:
         self._stderr_tail = []
         try:
             proc = subprocess.Popen(
-                [HERMES_BIN, "mcp", "serve"],
+                [HERMES_BIN, "mcp-serve"],
                 env=hermes_env(),
                 cwd=HERMES_HOME,
                 stdin=subprocess.PIPE,
@@ -346,11 +346,11 @@ class HermesMCPClient:
             if raw is None:
                 tail = " | ".join(self._stderr_tail[-8:]).strip()
                 detail = f": {tail[:900]}" if tail else ""
-                raise MCPTransportError(f"hermes mcp serve closed stdout{detail}")
+                raise MCPTransportError(f"hermes mcp-serve closed stdout{detail}")
             try:
                 obj = json.loads(raw)
             except json.JSONDecodeError:
-                log(f"ignoring non-JSON line from hermes mcp serve: {raw[:160]!r}")
+                log(f"ignoring non-JSON line from hermes mcp-serve: {raw[:160]!r}")
                 continue
             if isinstance(obj, dict) and obj.get("id") == msg_id:
                 return obj

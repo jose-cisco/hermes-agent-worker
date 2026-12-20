@@ -38,6 +38,10 @@ RUN UV_BIN="$(find "$HOME/.hermes/tools" -maxdepth 3 -type f -name uv | head -n 
         "python-telegram-bot[webhooks]==22.8" || exit 1; \
     done
 
+# Hermes v1.0.8 moved the MCP server out of core into the official `mcp-serve`
+# plugin (`hermes mcp serve` -> `hermes plugins install mcp-serve` + `hermes mcp-serve`).
+RUN hermes plugins install mcp-serve --yes-deps --enable
+
 WORKDIR /app
 COPY --chown=hermes:hermes app.py config.yaml /app/
 

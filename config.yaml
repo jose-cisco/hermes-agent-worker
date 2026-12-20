@@ -12,6 +12,7 @@ plugins:
   enabled:
   - google
   - hermes-mobile-app-connector
+  - mcp-serve
   - qqbot
   - weixin
   disabled: []

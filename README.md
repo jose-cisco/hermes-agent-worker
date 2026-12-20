@@ -4,7 +4,7 @@ Runs the **full Hermes Agent** off the 1 GB GCP e2-micro VM so the VM only hosts
 
 - `hermes gateway run --no-supervise --replace --accept-hooks` — Hermes messaging
   gateway (Telegram bot, kanban, cron)
-- `hermes mcp serve` — Hermes MCP server, bridged to **MCP Streamable HTTP** so
+- `hermes mcp-serve` — Hermes MCP server (from the official `mcp-serve` plugin), bridged to **MCP Streamable HTTP** so
   OpenClaw on the VM can use it as a remote MCP server
 
 Hosted on **Render Free** web service (Docker runtime): 512 MB RAM / 0.1 vCPU,
@@ -18,7 +18,8 @@ VM pings `/health` every 10 minutes via `keepalive.sh`.
 ## Container layout
 
 - `Dockerfile` — `python:3.11-slim` + official non-interactive Hermes installer
-  (`--skip-browser --skip-computer-use --no-gateway-service`) + MCP/Telegram deps.
+  (`--skip-browser --skip-computer-use --no-gateway-service`) + MCP/Telegram deps + the
+  official `mcp-serve` plugin.
 - `app.py` — seeds `$HERMES_HOME/{.env,config.yaml}` from environment variables,
   supervises `hermes gateway run`, and serves the MCP Streamable HTTP bridge on
   `$PORT` (Render injects `PORT=10000`; defaults to 8000 locally).
