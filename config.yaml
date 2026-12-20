@@ -13,8 +13,8 @@ plugins:
   - mcp-serve
   disabled: []
 model:
-  default: gemini-3.1-flash-lite
-  provider: gemini
+  default: "gemini-3.1-flash-lite"
+  provider: "gemini"
   base_url: https://openrouter.ai/api/v1
 kanban:
   review_dispatch: false

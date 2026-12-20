@@ -51,5 +51,13 @@ RUN hermes plugins install mcp-serve --yes-deps --enable
 WORKDIR /app
 COPY --chown=hermes:hermes app.py config.yaml /app/
 
+# Install the worker's slim config BEFORE the last dependency sync and then
+# sync PM's venv against it. PM stamps the enabled-plugin set into the venv
+# state; without this the first launch in the container sees a stale stamp and
+# rebuilds the whole dependency graph (5+ minutes, >500 MB) at runtime, which
+# OOM-kills a Render free 512 MB instance on every fresh boot / redeploy.
+RUN cp /app/config.yaml "$HERMES_HOME/config.yaml" \
+ && hermes pm install
+
 EXPOSE 10000
 CMD ["python3", "/app/app.py"]

@@ -136,10 +136,17 @@ def seed_hermes_home() -> None:
                     out_lines[i] = f"  default: {json.dumps(MODEL)}"
                 elif stripped.startswith("provider:"):
                     out_lines[i] = f"  provider: {json.dumps(PROVIDER)}"
-        _write_private(
-            os.path.join(HERMES_HOME, "config.yaml"),
-            "\n".join(out_lines) + "\n",
-        )
+        desired_cfg = "\n".join(out_lines) + "\n"
+        dest_cfg = os.path.join(HERMES_HOME, "config.yaml")
+        try:
+            with open(dest_cfg, "r", encoding="utf-8") as fh:
+                same_cfg = fh.read() == desired_cfg
+        except OSError:
+            same_cfg = False
+        # Leave the image-baked config (and its PM dependency stamp) untouched
+        # when the runtime seed matches it byte for byte.
+        if not same_cfg:
+            _write_private(dest_cfg, desired_cfg)
 
 
 # ---------------------------------------------------------------------------
