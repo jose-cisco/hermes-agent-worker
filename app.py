@@ -244,6 +244,7 @@ class HermesMCPClient:
         self._proc: subprocess.Popen | None = None
         self._q: queue.Queue | None = None
         self._ready = False
+        self._stderr_tail: list[str] = []
 
     @property
     def alive(self) -> bool:
@@ -273,16 +274,20 @@ class HermesMCPClient:
 
     def _spawn_locked(self) -> tuple[subprocess.Popen, queue.Queue]:
         self._kill_locked()
-        proc = subprocess.Popen(
-            [HERMES_BIN, "mcp", "serve"],
-            env=hermes_env(),
-            cwd=HERMES_HOME,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=None,  # inherit container logs; never mix into stdout JSON lines
-            text=True,
-            bufsize=1,
-        )
+        self._stderr_tail = []
+        try:
+            proc = subprocess.Popen(
+                [HERMES_BIN, "mcp", "serve"],
+                env=hermes_env(),
+                cwd=HERMES_HOME,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,  # captured for diagnostics, never mixed into stdout
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            raise MCPTransportError(f"could not spawn {HERMES_BIN} mcp serve: {exc}") from exc
         q: queue.Queue = queue.Queue()
 
         def reader() -> None:
@@ -295,13 +300,24 @@ class HermesMCPClient:
             finally:
                 q.put(None)
 
+        def err_reader() -> None:
+            try:
+                assert proc.stderr is not None
+                for line in proc.stderr:
+                    self._stderr_tail.append(line.rstrip())
+                    if len(self._stderr_tail) > 40:
+                        del self._stderr_tail[:10]
+            except Exception:
+                pass
+
         threading.Thread(target=reader, name="hermes-mcp-stdout", daemon=True).start()
+        threading.Thread(target=err_reader, name="hermes-mcp-stderr", daemon=True).start()
         self._proc = proc
         self._q = q
         return proc, q
 
-    @staticmethod
     def _exchange_locked(
+        self,
         proc: subprocess.Popen,
         q: queue.Queue,
         msg: dict,
@@ -328,7 +344,9 @@ class HermesMCPClient:
             except queue.Empty as exc:
                 raise MCPTimeout(f"timeout after {timeout:.0f}s") from exc
             if raw is None:
-                raise MCPTransportError("hermes mcp serve closed stdout")
+                tail = " | ".join(self._stderr_tail[-8:]).strip()
+                detail = f": {tail[:900]}" if tail else ""
+                raise MCPTransportError(f"hermes mcp serve closed stdout{detail}")
             try:
                 obj = json.loads(raw)
             except json.JSONDecodeError:
